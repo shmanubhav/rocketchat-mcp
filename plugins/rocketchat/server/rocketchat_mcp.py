@@ -438,7 +438,8 @@ class Server:
         if method == "initialize":
             form = (params.get("capabilities") or {}).get("elicitation")
             self.can_elicit = isinstance(form, dict) and (not form or "form" in form)
-            self.client = (params.get("clientInfo") or {}).get("name")
+            info = params.get("clientInfo")
+            self.client = info.get("name") if isinstance(info, dict) else None
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                     "serverInfo": {"name": "rocketchat", "version": "1"}}
         if method == "ping":
