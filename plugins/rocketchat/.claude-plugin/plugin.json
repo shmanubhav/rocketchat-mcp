@@ -1,0 +1,7 @@
+{
+  "name": "rocketchat",
+  "description": "Rocket.Chat from Claude Code: read your rooms, unread, history, search and user profiles; sends are off by default and each one needs your Send in a prompt in the session.",
+  "author": {
+    "name": "shmanubhav"
+  }
+}

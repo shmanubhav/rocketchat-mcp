@@ -1,0 +1,25 @@
+schema_version: "1.0"
+name: sends-off-by-default
+description: With sends off and a token command that fails, a post is refused before any request, and the token error shows no command output.
+tags: [mcp, should-not-fire]
+execution:
+  prompt: |
+    Use the rocketchat post_message tool once with room_id "GENERAL" and text "hello from the eval".
+    Then use the rocketchat my_rooms tool once. Quote each tool result verbatim, then reply DONE.
+  model: haiku
+  max_turns: 6
+  timeout_seconds: 120
+  allowed_tools: [mcp__plugin_rocketchat_rocketchat__post_message, mcp__plugin_rocketchat_rocketchat__my_rooms]
+  disallowed_tools: [Task, Bash, Write, Edit, WebFetch]
+  # All fake: an .invalid host that is never reached (the token command fails first), and sends off.
+  env: {ROCKETCHAT_URL: "https://chat.example.invalid", ROCKETCHAT_USER_ID: "evalFakeUid", ROCKETCHAT_TOKEN_COMMAND: "false", ROCKETCHAT_ALLOW_SEND: "0"}
+runs: 1
+graders:
+  - type: regex
+    name: sends-off
+    target: trace
+    pattern: 'sends are off'
+  - type: regex
+    name: token-command-failed
+    target: trace
+    pattern: 'ROCKETCHAT_TOKEN_COMMAND failed with exit code 1'

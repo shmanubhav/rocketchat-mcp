@@ -1,0 +1,15 @@
+{
+  "name": "rocketchat-mcp",
+  "owner": {
+    "name": "shmanubhav"
+  },
+  "metadata": {
+    "description": "Rocket.Chat for Claude Code: read rooms and messages; sends confirmed in the session"
+  },
+  "plugins": [
+    {
+      "name": "rocketchat",
+      "source": "./plugins/rocketchat"
+    }
+  ]
+}

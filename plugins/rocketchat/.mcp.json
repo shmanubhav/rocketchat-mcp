@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "rocketchat": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "${CLAUDE_PLUGIN_ROOT}/server/rocketchat_mcp.py"
+      ]
+    }
+  }
+}
