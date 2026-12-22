@@ -38,3 +38,7 @@ env = { ROCKETCHAT_URL = "https://chat.example.com", ROCKETCHAT_USER_ID = "<your
 - The Send prompt guards sends made through the tools in Claude Code. The server trusts its MCP client, so it is no defence against a program running as you (an AI agent's shell tool included) that drives the server itself or uses your token directly.
 
 Details: [plugins/rocketchat/README.md](plugins/rocketchat/README.md).
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
