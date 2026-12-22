@@ -436,7 +436,8 @@ class Server:
     def handle(self, msg):
         method, params = msg.get("method"), msg.get("params") or {}
         if method == "initialize":
-            form = (params.get("capabilities") or {}).get("elicitation")
+            caps = params.get("capabilities")
+            form = caps.get("elicitation") if isinstance(caps, dict) else None
             self.can_elicit = isinstance(form, dict) and (not form or "form" in form)
             info = params.get("clientInfo")
             self.client = info.get("name") if isinstance(info, dict) else None

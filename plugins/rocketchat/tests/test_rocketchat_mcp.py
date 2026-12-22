@@ -442,7 +442,7 @@ class SendGate(Base):
         self.s.can_elicit = False
         self.assertNothingSent(*self.raw("post_message", room_id="r1", text="hi"), "does not", no_reads=True)
         self.assertEqual(self.handoffs, [])
-        for caps, want in ((None, False), ({}, False), ({"elicitation": None}, False), ({"elicitation": {"url": {}}}, False),
+        for caps, want in ((None, False), ({}, False), ("x", False), (["elicitation"], False), (7, False), ({"elicitation": None}, False), ({"elicitation": {"url": {}}}, False),
                            ({"elicitation": []}, False), ({"elicitation": "form"}, False), ({"elicitation": {}}, True),
                            ({"elicitation": {"form": {}}}, True), ({"elicitation": {"form": {}, "url": {}}}, True)):
             self.make()
