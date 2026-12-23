@@ -4,13 +4,16 @@ loopback HTTP servers on this machine, and the stdio tests run the server with c
 import io
 import json
 import os
+import random
 import secrets
 import subprocess
 import sys
 import threading
 import unittest
+from collections import Counter
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(os.path.dirname(HERE), "server", "rocketchat_mcp.py")
@@ -955,6 +958,228 @@ class HandOff(unittest.TestCase):
         self.assertEqual([m.get("id") for m in out], [1, 2])
         self.assertIn("does not", self.result()[0])
         self.assertEqual(self.t.calls, [])
+
+
+class GrantModel:
+    """The send rules on their own: a grant covers one exact send, and `gone` keeps the rule that ended each grant.
+    1 only the exact send shown, 2 good once, 3 a failed use that reaches the grant check spends it, 4 it expires,
+    5 the oldest goes past MAX_GRANTS, 6 only a decline leaves a grant, 7 nothing goes out with sends off. A call refused
+    before the grant check ("early", or 7) sends nothing and leaves its grant as it was, so it is good again once sends are
+    back on, if it has not expired. A send that fails on the way still spends its grant."""
+
+    def __init__(self, on):
+        self.on, self.held, self.gone, self.kept = on, {}, {}, set()
+
+    def end(self, grant, rule):
+        del self.held[grant]
+        self.gone[grant] = rule
+
+    def expire(self, now):
+        for grant in [g for g, (_, issued) in self.held.items() if now - issued >= rc.GRANT_WAIT]:
+            self.end(grant, 4)
+
+    def issue(self, grant, send, answer, now):
+        self.expire(now)
+        if len(self.held) == rc.MAX_GRANTS:
+            self.end(next(iter(self.held)), 5)
+        self.held[grant] = (send, now)
+        if answer != "decline":
+            self.end(grant, 6)
+
+    def refusal(self, grant, send, now, early):
+        """Uses the grant: None when the send goes out, else what stops it."""
+        self.expire(now)
+        if early or not self.on:
+            why = "early" if self.on else 7
+            if grant in self.held:
+                self.kept.add((grant, why))
+            return why
+        if grant not in self.held:
+            return self.gone.get(grant, 1)
+        good = self.held[grant][0] == send
+        self.end(grant, 2 if good else 3)
+        return None if good else 1
+
+
+class GrantSequences(Base):
+    """Seeded random sequences of asks, uses and clock steps: the real server and GrantModel must agree after each one."""
+
+    SEED, SEQUENCES = 2607, 3000
+    WORDS = ("ok", "tada", "up")
+    MESSAGES = {"r1": ("m1", "m3"), "r2": ("m2", "m4")}
+    MADE_UP = "A" * 32
+    EARLY = ("thread in another room", "room not yours", "text not showable", "unknown argument")
+    FAILS = ("HTTP 500", "transport error")
+    KINDS = ("ask", "use", "made up", "tick", "early", "post fails", "switch", "blink")
+
+    def random_send(self, rng):
+        name, room = rng.choice(rc.SENDS), rng.choice(sorted(self.MESSAGES))
+        return name, room, "" if name == "post_message" else rng.choice(self.MESSAGES[room]), rng.choice(self.WORDS)
+
+    def random_ops(self, rng):
+        ops, size = [], rng.randint(5, 40)
+        weights = rng.choice(((45, 38, 5, 12, 12, 8, 3, 5), (72, 24, 2, 2, 6, 2, 1, 1)))
+        for kind in rng.choices(self.KINDS, weights, k=size):
+            if kind == "ask":
+                ops.append((kind, self.random_send(rng), rng.choices(("decline", "accept", "cancel"), (8, 1, 1))[0]))
+            elif kind == "use":
+                change = rng.choices(("", "text", "room", "message", "action"), (6, 1, 1, 1, 1))[0]
+                ops.append((kind, rng.choice((0, rng.randrange(8), rng.randrange(8, 16))), change))
+            elif kind == "early":
+                ops.append((kind, rng.choice((0, rng.randrange(8))), rng.choice(self.EARLY)))
+            elif kind == "post fails":
+                ops.append((kind, rng.choice((0, rng.randrange(8))), rng.choice(self.FAILS)))
+            elif kind == "switch":
+                ops.append((kind, rng.choices(("1", "0", ""), (4, 1, 1))[0]))
+            elif kind == "blink":
+                ops += [("switch", rng.choice(("0", ""))), ("use", rng.choice((0, 1)), ""), ("switch", "1")]
+            elif kind == "made up":
+                ops.append((kind, self.random_send(rng)))
+            else:
+                ops.append((kind, rng.choice((1, rng.randrange(60), rng.randrange(2 * rc.GRANT_WAIT),
+                                              rc.GRANT_WAIT - 1, rc.GRANT_WAIT, rc.GRANT_WAIT + 1))))
+        return ops[:size]
+
+    def changed(self, send, change):
+        name, room, message, word = send
+        if change == "text":
+            word = self.WORDS[(self.WORDS.index(word) + 1) % len(self.WORDS)]
+        elif change == "room" or change == "message" and not message:
+            other = "r2" if room == "r1" else "r1"
+            message = message and self.MESSAGES[other][self.MESSAGES[room].index(message)]
+            room = other
+        elif change == "message":
+            message = self.MESSAGES[room][1 - self.MESSAGES[room].index(message)]
+        elif change == "action":
+            name = rc.SENDS[(rc.SENDS.index(name) + 1) % len(rc.SENDS)]
+            message = "" if name == "post_message" else message or self.MESSAGES[room][0]
+        return name, room, message, word
+
+    def refused_early(self, send, how):
+        """The send turned into a call the server refuses before the grant check: (send, arguments to add or replace)."""
+        name, room, message, word = send
+        if how == "thread in another room":
+            return ("reply_thread", room, message or self.MESSAGES[room][0], word), {"room_id": "r2" if room == "r1" else "r1"}
+        if how == "room not yours":
+            return (name, "r9", message, word), {}
+        if how == "text not showable":
+            return (name, room, message, word + "\n"), {}
+        return send, {"extra": "x"}
+
+    def request(self, send):
+        """(tool arguments, the one request that send makes)."""
+        name, room, message, word = send
+        if name == "react":
+            return {"message_id": message, "emoji": word}, ("chat.react", {"messageId": message, "emoji": ":%s:" % word, "shouldReact": True})
+        if name == "reply_thread":
+            return {"room_id": room, "thread_id": message, "text": word}, ("chat.sendMessage", {"message": {"rid": room, "tmid": message, "msg": word}})
+        return {"room_id": room, "text": word}, ("chat.sendMessage", {"message": {"rid": room, "msg": word}})
+
+    def reply(self):
+        """The client's side of a hand-off: keeps the request the server wrote and gives this step's answer."""
+        ask = json.loads(self.s._out.getvalue().splitlines()[-1])
+        self.handoffs.append(ask["params"]["message"])
+        return json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"action": self.action}}) + "\n"
+
+    def transport(self, method, *rest):
+        answer = self.t(method, *rest)
+        if method != "POST" or not self.post_fails:
+            return answer
+        if self.post_fails == "HTTP 500":
+            return 500, b'{"success": false, "error": "down"}'
+        raise rc.ToolError("Rocket.Chat request failed: URLError")
+
+    def went(self, send, sent):
+        """(room id, text) of the one request a send made; a reaction names only its message, so its room is the message's."""
+        [(_, body)] = sent
+        message = body.get("message")
+        return (message["rid"], message["msg"]) if message else (send[1], body["emoji"])
+
+    def attempt(self, send, **more):
+        """One real tool call: (text, is error, the requests it posted)."""
+        name, room, message, _ = send
+        self.t.routes["/api/v1/chat.getMessage"] = (200, {"success": True, "message": {
+            "_id": message, "rid": room, "msg": "hello there", "u": {"username": "alice"}}})
+        self.t.calls.clear()
+        self.handoffs.clear()
+        self.s._out = io.StringIO()
+        text, err = self.raw(name, **dict(self.request(send)[0], **more))
+        return text, err, [(c[1].split("/api/v1/")[1], json.loads(c[3])) for c in self.t.calls if c[0] == "POST"]
+
+    def step(self, op, model, issued):
+        if op[0] == "tick":
+            self.clock += op[1]
+            return
+        if op[0] == "switch":
+            self.s.env["ROCKETCHAT_ALLOW_SEND"] = op[1]
+            model.on = op[1] == "1"
+            return
+        self.post_fails = op[2] if op[0] == "post fails" else None
+        if op[0] == "ask":
+            _, send, self.action = op
+            text, err, sent = self.attempt(send)
+            self.assertEqual((sent, err), ([], True), "rule 6: a call with no grant sent something")
+            self.assertEqual(len(self.handoffs), int(model.on), "rule %d: hand-offs started" % (6 if model.on else 7))
+            if model.on:
+                grant, shown = self.needed(text, err)
+                model.issue(grant, send, self.action, self.clock)
+                issued.append((grant, send))
+                _, _, _, room, _, _, words = parts(shown)
+                self.prompted[grant] = room, words
+        else:
+            if op[0] != "made up" and issued:
+                grant, send = issued[-1 - op[1] % len(issued)]
+            else:
+                grant, send = self.MADE_UP, op[1] if op[0] == "made up" else ("post_message", "r1", "", "ok")
+            more = {}
+            if op[0] == "early":
+                send, more = self.refused_early(send, op[2])
+            elif op[0] == "use":
+                send = self.changed(send, op[2])
+            rule = model.refusal(grant, send, self.clock, op[0] == "early")
+            exact = (grant, send) in issued and not more
+            text, err, sent = self.attempt(send, confirm=grant, **more)
+            want = [] if rule else [self.request(send)[1]]
+            self.assertEqual((sent, err), (want, bool(rule or self.post_fails)), "%s: %s" % ("rule %s" % rule if rule else "a good grant sends", text))
+            self.assertEqual(self.handoffs, [], "a call with a grant started a hand-off")
+            if rule == "early":
+                self.assertNotIn("grant is not good", text, "rule early: the call reached the grant check")
+                self.counts[op[2]] += 1
+            if rule == 7 and exact and grant in model.held:
+                self.counts["good grant, sends off"] += 1
+            if rule == 2 and exact and grant in self.failed:
+                self.counts["retry after a failed post"] += 1
+            if not rule:
+                self.assertEqual(self.went(send, sent), self.prompted[grant], "rule 1: what went out is not what was shown")
+                if self.post_fails:
+                    self.failed.add(grant)
+                for why in ("early", 7):
+                    self.counts["sent after %s" % why] += (grant, why) in model.kept
+            self.counts[rule or self.post_fails or "sent"] += 1
+        self.assertLessEqual(len(self.s._grants), rc.MAX_GRANTS, "rule 5: too many grants held")
+
+    def test_random_sequences_agree_with_the_model(self):
+        self.assertEqual((rc.GRANT_WAIT, rc.MAX_GRANTS), (300, 8))
+        self.counts = Counter()
+        for i in range(self.SEQUENCES):
+            rng = random.Random("%d:%d" % (self.SEED, i))
+            switch = rng.choices(("1", "0", ""), (18, 1, 1))[0]
+            ops = self.random_ops(rng)
+            self.make(env={"ROCKETCHAT_ALLOW_SEND": switch}, routes=dict(ROUTES))
+            del self.s.hand_off
+            self.s._in = SimpleNamespace(readline=self.reply)
+            self.s.transport = self.transport
+            self.prompted, self.failed = {}, set()
+            model, issued = GrantModel(switch == "1"), []
+            for n, op in enumerate(ops):
+                try:
+                    self.step(op, model, issued)
+                except Exception as e:
+                    self.fail("seed %d, sequence %d, ROCKETCHAT_ALLOW_SEND=%r, operation %d %r: %s\noperations: %r"
+                              % (self.SEED, i, switch, n, op, e, ops))
+        for outcome in ("sent", 1, 2, 3, 4, 5, 6, 7, "early", "sent after early", "good grant, sends off", "sent after 7",
+                        "retry after a failed post") + self.EARLY + self.FAILS:
+            self.assertGreater(self.counts[outcome], 100, "the sequences hardly reach %s: %s" % (outcome, self.counts))
 
 
 class PlainSlug(unittest.TestCase):
